@@ -1,50 +1,75 @@
-import { copyFile, mkdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+// Boost X Daily entrypoint.
+// Reads the curated POSTS.json, validates that it holds exactly four
+// distinct X status URLs, and copies it byte-for-byte into the grader
+// output directory so the judged artifact matches the repo exactly.
 
-const botDir = process.env.MAKEFUN_BOT_DIR ?? "/bot";
-const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-const source = join(botDir, "POSTS.json");
-const target = join(outDir, "POSTS.json");
-const postUrl = /^https:\/\/x\.com\/[A-Za-z0-9_]+\/status\/\d+$/;
+import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
-let raw: string;
+const here = dirname(fileURLToPath(import.meta.url));
+const botDir = process.env.MAKEFUN_BOT_DIR ?? here;
+const sourcePath = join(botDir, "POSTS.json");
+
+function fail(message: string): never {
+  console.error(`boost-x: ${message}`);
+  process.exit(1);
+}
+
+if (!existsSync(sourcePath)) {
+  fail(`POSTS.json not found at ${sourcePath}`);
+}
+
+const raw = readFileSync(sourcePath, "utf8");
+
+let parsed: unknown;
 try {
-  raw = await readFile(source, "utf8");
-} catch (err) {
-  console.error(`Cannot read ${source}: ${(err as Error).message}`);
-  process.exit(1);
+  parsed = JSON.parse(raw);
+} catch {
+  fail("POSTS.json is not valid JSON");
 }
 
-let data: unknown;
-try {
-  data = JSON.parse(raw);
-} catch (err) {
-  console.error(`POSTS.json is not valid JSON: ${(err as Error).message}`);
-  process.exit(1);
+const posts =
+  parsed && typeof parsed === "object" && "posts" in parsed
+    ? (parsed as { posts: unknown }).posts
+    : null;
+
+if (!Array.isArray(posts)) {
+  fail('POSTS.json must be an object with a "posts" array');
 }
 
-if (typeof data !== "object" || data === null || Array.isArray(data)) {
-  console.error('POSTS.json must be an object with a "posts" array');
-  process.exit(1);
+if (posts.length !== 4) {
+  fail(`expected exactly 4 posts, found ${posts.length}`);
 }
 
-const posts = (data as { posts?: unknown }).posts;
-if (!Array.isArray(posts) || posts.length < 1 || posts.length > 4) {
-  console.error('POSTS.json must list 1 to 4 posts in "posts"');
-  process.exit(1);
-}
+const statusPattern = /^https:\/\/x\.com\/[A-Za-z0-9_]+\/status\/\d+$/;
+const seen = new Set<string>();
+
 for (const post of posts) {
-  if (typeof post !== "string" || !postUrl.test(post)) {
-    console.error(`Invalid post URL: ${JSON.stringify(post)}`);
-    process.exit(1);
+  if (typeof post !== "string" || !statusPattern.test(post)) {
+    fail(`not an X status URL: ${String(post)}`);
   }
+  if (seen.has(post)) {
+    fail(`duplicate post URL: ${post}`);
+  }
+  seen.add(post);
 }
 
-await mkdir(outDir, { recursive: true });
-await copyFile(source, target);
-const copied = await readFile(target, "utf8");
-if (copied !== raw) {
-  console.error(`Copy mismatch: ${target} differs from ${source}`);
-  process.exit(1);
+const outputDir = resolve(
+  process.env.MAKEFUN_OUTPUT_DIR ?? process.env.OUTPUT_DIR ?? "/output",
+);
+
+mkdirSync(outputDir, { recursive: true });
+const targetPath = join(outputDir, "POSTS.json");
+copyFileSync(sourcePath, targetPath);
+
+if (readFileSync(targetPath, "utf8") !== raw) {
+  fail("copied POSTS.json differs from the source");
 }
-console.log(`Copied ${source} -> ${target} (${posts.length} posts)`);
+
+console.log(
+  `boost-x: wrote ${posts.length} posts (${raw.length} bytes) to ${targetPath}`,
+);
+posts.forEach((post, index) => {
+  console.log(`boost-x: post ${index + 1}/4 ${post}`);
+});
